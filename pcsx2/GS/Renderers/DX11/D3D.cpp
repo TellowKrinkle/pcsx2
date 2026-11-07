@@ -25,7 +25,12 @@
 #include <dxcapi.h>
 #include <fstream>
 
-#include "fmt/format.h"
+#include <fmt/format.h>
+#include <rashader-lite.h>
+
+#define SPIRV_CROSS_EXCEPTIONS_TO_ASSERTIONS
+#include <spirv_hlsl.hpp>
+#include <spirv_parser.hpp>
 
 static u32 s_next_bad_shader_id = 1;
 
@@ -706,4 +711,109 @@ wil::com_ptr_nothrow<ID3DBlob> D3D::CompileShader(D3D::ShaderType type, D3D::Sha
 		return CompileShaderDXBC(type, shader_model, debug, code, macros, entry_point);
 	else
 		return CompileShaderDXIL(type, shader_model, debug, code, macros, entry_point);
+}
+
+static spirv_cross::HLSLResourceBinding MakeResourceBinding(spirv_cross::ExecutionModel stage, u32 set, u32 idx, u32 buffer, u32 texture)
+{
+	spirv_cross::HLSLResourceBinding binding;
+	binding.stage = stage;
+	binding.desc_set = set;
+	binding.binding = idx;
+	binding.cbv.register_binding = buffer;
+	binding.srv.register_binding = texture;
+	binding.sampler.register_binding = texture;
+	return binding;
+}
+
+static wil::com_ptr_nothrow<ID3DBlob> CompileRAShaderIR(spirv_cross::ParsedIR&& ir, const rashader::Pass& pass, bool debug, D3D::ShaderModel sm, D3D::ShaderType type)
+{
+	using namespace D3D;
+	static constexpr u32 PUSH_SET = spirv_cross::ResourceBindingPushConstantDescriptorSet;
+	static constexpr u32 PUSH_BIND = spirv_cross::ResourceBindingPushConstantBinding;
+	u32 stage_flag = type == ShaderType::Vertex ? rashader::STAGE_FLAG_VS : rashader::STAGE_FLAG_FS;
+	spv::ExecutionModel stage = type == ShaderType::Vertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
+
+	spirv_cross::CompilerHLSL compiler(ir);
+	spirv_cross::CompilerHLSL::Options options;
+	u32 sm_u32 = static_cast<u32>(sm);
+	options.shader_model = (sm_u32 >> 4) * 10 + (sm_u32 & 0xf);
+	compiler.set_hlsl_options(options);
+	compiler.add_vertex_attribute_remap({0, "POSITION"});
+	compiler.add_vertex_attribute_remap({1, "TEXCOORD"});
+	if (pass.ubo.stages & stage_flag)
+		compiler.add_hlsl_resource_binding(MakeResourceBinding(stage, 0, pass.ubo.binding, 0, 0));
+	if (pass.push.stages & stage_flag)
+		compiler.add_hlsl_resource_binding(MakeResourceBinding(stage, PUSH_SET, PUSH_BIND, 1, 0));
+	size_t nbindings = pass.bindings.size();
+	for (size_t i = 0; i < nbindings; i++)
+	{
+		const rashader::BoundTexture& tex = pass.bindings[i];
+		if (tex.stages & stage_flag)
+			compiler.add_hlsl_resource_binding(MakeResourceBinding(stage, 0, tex.binding, 0, static_cast<u32>(i)));
+	}
+
+	return CompileShader(type, sm, debug, compiler.compile());
+}
+
+struct IOUsage
+{
+	u32 location;
+	spirv_cross::ID vs_id;
+	spirv_cross::ID ps_id;
+};
+
+D3D::VSPS D3D::CompileRAShaderSPIRV(const rashader::Pass& pass, bool debug, ShaderModel sm)
+{
+	spirv_cross::Parser vs_parser(pass.vs_spirv);
+	spirv_cross::Parser ps_parser(pass.fs_spirv);
+
+	vs_parser.parse();
+	ps_parser.parse();
+
+	spirv_cross::ParsedIR& vs_ir = vs_parser.get_parsed_ir();
+	spirv_cross::ParsedIR& ps_ir = ps_parser.get_parsed_ir();
+
+	// Match up the VS output to the FS input
+	std::vector<IOUsage> usage;
+	for (spirv_cross::ID id : vs_ir.ids_for_type[spirv_cross::TypeVariable])
+	{
+		const spirv_cross::SPIRVariable& var = vs_ir.get<spirv_cross::SPIRVariable>(id);
+		if (var.storage != spv::StorageClassOutput)
+			continue;
+		if (!vs_ir.has_decoration(id, spv::DecorationLocation))
+			continue;
+		u32 loc = vs_ir.get_decoration(id, spv::DecorationLocation);
+		usage.push_back({loc, id});
+	}
+	for (spirv_cross::ID id : ps_ir.ids_for_type[spirv_cross::TypeVariable])
+	{
+		spirv_cross::SPIRVariable& var = ps_ir.get<spirv_cross::SPIRVariable>(id);
+		if (var.storage != spv::StorageClassInput)
+			continue;
+		if (!ps_ir.has_decoration(id, spv::DecorationLocation))
+			continue;
+		u32 loc = ps_ir.get_decoration(id, spv::DecorationLocation);
+		bool found = false;
+		for (IOUsage& u : usage)
+		{
+			if (u.location == loc)
+			{
+				u.ps_id = id;
+				found = true;
+			}
+		}
+		if (!found)
+			var.storage = spv::StorageClassPrivate; // VS doesn't output, remove
+	}
+	for (const IOUsage& u : usage)
+		if (!u.ps_id)
+			vs_ir.get<spirv_cross::SPIRVariable>(u.vs_id).storage = spv::StorageClassPrivate;
+
+	wil::com_ptr_nothrow<ID3DBlob> vs = CompileRAShaderIR(std::move(vs_ir), pass, debug, sm, ShaderType::Vertex);
+	if (!vs)
+		return {};
+	wil::com_ptr_nothrow<ID3DBlob> ps = CompileRAShaderIR(std::move(ps_ir), pass, debug, sm, ShaderType::Pixel);
+	if (!ps)
+		return {};
+	return {std::move(vs), std::move(ps)};
 }
