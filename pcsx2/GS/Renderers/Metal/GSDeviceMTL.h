@@ -137,7 +137,7 @@ class GSTextureMTL;
 class GSDeviceMTL final : public GSDevice
 {
 public:
-	static constexpr u8 MAX_IN_FLIGHT = 3;
+	static constexpr u8 MAX_IN_FLIGHT = GSUploadBuffer::DELAY_UNTIL_REUSE;
 	using DepthStencilSelector = GSHWDrawConfig::DepthStencilSelector;
 	using SamplerSelector = GSHWDrawConfig::SamplerSelector;
 	enum class UsePresentDrawable : u8
@@ -398,7 +398,7 @@ public:
 
 	bool DoCAS(GSTexture* sTex, GSTexture* dTex, bool sharpen_only, const std::array<u32, NUM_CAS_CONSTANTS>& constants) override;
 
-	GSRAPipeline* CompileRAShaderPipeline(const rashader::FilterChain& chain, size_t pass) override;
+	GSRAPipelineCompiler* CreateRAPipelineCompiler() override;
 	GSRAFilterChain* CreateRAFilterChain() override;
 	void DestroyRAFilterChain(GSRAFilterChain* chain) override;
 	bool FinalizeRAFilterChain(GSRAFilterChain& chain) override;

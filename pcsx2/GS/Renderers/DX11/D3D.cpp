@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "GS/GSShaderCompileIndicator.h"
 #include "GS/Renderers/Common/GSDevice.h"
+#include "GS/Renderers/Common/GSRAShader.h"
 #include "GS/Renderers/DX11/D3D.h"
 #include "GS/GSExtra.h"
 #include "Host.h"
@@ -762,7 +763,7 @@ struct IOUsage
 	spirv_cross::ID ps_id;
 };
 
-D3D::VSPS D3D::CompileRAShaderSPIRV(const rashader::Pass& pass, bool debug, ShaderModel sm)
+D3D::VSPS D3D::CompileRAShaderSPIRV(class GSRAPipelineCompileFeedback& feedback, const GSRAFilterChain& chain, const rashader::Pass& pass, bool debug, ShaderModel sm)
 {
 	spirv_cross::Parser vs_parser(pass.vs_spirv);
 	spirv_cross::Parser ps_parser(pass.fs_spirv);
@@ -810,10 +811,10 @@ D3D::VSPS D3D::CompileRAShaderSPIRV(const rashader::Pass& pass, bool debug, Shad
 			vs_ir.get<spirv_cross::SPIRVariable>(u.vs_id).storage = spv::StorageClassPrivate;
 
 	wil::com_ptr_nothrow<ID3DBlob> vs = CompileRAShaderIR(std::move(vs_ir), pass, debug, sm, ShaderType::Vertex);
-	if (!vs)
+	if (!vs || !feedback.IncShaders(chain))
 		return {};
 	wil::com_ptr_nothrow<ID3DBlob> ps = CompileRAShaderIR(std::move(ps_ir), pass, debug, sm, ShaderType::Pixel);
-	if (!ps)
+	if (!ps || !feedback.IncShaders(chain))
 		return {};
 	return {std::move(vs), std::move(ps)};
 }

@@ -20,6 +20,9 @@ namespace rashader
 	struct Pass;
 }
 
+class GSRAPipelineCompileFeedback;
+class GSRAFilterChain;
+
 namespace D3D
 {
 	// create a dxgi factory
@@ -98,5 +101,5 @@ namespace D3D
 		wil::com_ptr_nothrow<ID3DBlob> ps;
 		bool operator!() const { return !vs; }
 	};
-	VSPS CompileRAShaderSPIRV(const rashader::Pass& pass, bool debug, ShaderModel sm);
+	VSPS CompileRAShaderSPIRV(GSRAPipelineCompileFeedback& feedback, const GSRAFilterChain& chain, const rashader::Pass& pass, bool debug, ShaderModel sm);
 }; // namespace D3D
