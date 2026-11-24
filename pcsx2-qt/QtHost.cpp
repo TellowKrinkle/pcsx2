@@ -2161,6 +2161,8 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -nofullscreen: Prevents fullscreen mode from triggering if enabled.\n");
 	std::fprintf(stderr, "  -bigpicture: Forces PCSX2 to use the Big Picture mode (useful for controller-only and couch play).\n");
 	std::fprintf(stderr, "  -earlyconsolelog: Forces logging of early console messages to console.\n");
+	std::fprintf(stderr, "  -exit-on-log: Exit the emulator if the emulated application logs a specific line.\n");
+	std::fprintf(stderr, "  -vm-logfile: Filter logs to just output from the emulated application and write them to the specified file.\n");
 	std::fprintf(stderr, "  -testconfig: Initializes configuration and checks version, then exits.\n");
 	std::fprintf(stderr, "  -setupwizard: Forces initial setup wizard to run.\n");
 	std::fprintf(stderr, "  -debugger: Open debugger and break on entry point.\n");
@@ -2297,6 +2299,22 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			else if (CHECK_ARG(QStringLiteral("-earlyconsolelog")))
 			{
 				InitializeEarlyConsole();
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-exit-on-log")))
+			{
+				g_exit_on_log = strdup((++it)->toUtf8());
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-vm-logfile")))
+			{
+				Error err;
+				g_vm_log_output = FileSystem::OpenCFile((++it)->toUtf8(), "wb", &err);
+				if (!g_vm_log_output)
+				{
+					std::fprintf(stderr, "Failed to open vm logfile: %s\n", err.GetDescription().c_str());
+					return false;
+				}
 				continue;
 			}
 			else if (CHECK_ARG(QStringLiteral("-bigpicture")))
