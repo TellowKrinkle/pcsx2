@@ -125,6 +125,18 @@ bool RGBA8Image::SaveToFile(const char* filename, u8 quality) const
 	return false;
 }
 
+static bool ValidateSize(u32 width, u32 height)
+{
+	if (!width || !height)
+		return false;
+	u64 bpp = sizeof(u32);
+	if (bpp * width > UINT32_MAX)
+		return false;
+	if (bpp * width * height > UINT32_MAX)
+		return false;
+	return true;
+}
+
 bool RGBA8Image::LoadFromFile(const char* filename, std::FILE* fp)
 {
 	const std::string_view extension(Path::GetExtension(filename));
@@ -135,7 +147,7 @@ bool RGBA8Image::LoadFromFile(const char* filename, std::FILE* fp)
 		return false;
 	}
 
-	return handler->file_loader(this, filename, fp);
+	return handler->file_loader(this, filename, fp) && ValidateSize(m_width, m_height);
 }
 
 bool RGBA8Image::LoadFromBuffer(const char* filename, const void* buffer, size_t buffer_size)
@@ -148,7 +160,7 @@ bool RGBA8Image::LoadFromBuffer(const char* filename, const void* buffer, size_t
 		return false;
 	}
 
-	return handler->buffer_loader(this, buffer, buffer_size);
+	return handler->buffer_loader(this, buffer, buffer_size) && ValidateSize(m_width, m_height);
 }
 
 bool RGBA8Image::SaveToFile(const char* filename, std::FILE* fp, u8 quality) const
