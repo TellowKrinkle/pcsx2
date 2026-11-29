@@ -269,6 +269,7 @@ void GSDeviceMTL::DrawCommandBufferFinished(u64 draw, id<MTLCommandBuffer> buffe
 
 void GSDeviceMTL::FlushEncoders()
 {
+	[m_previous_cmdbufs[m_command_buffer_index] waitUntilCompleted];
 	bool needs_submit = m_current_render_cmdbuf;
 	if (needs_submit)
 	{
@@ -345,7 +346,11 @@ void GSDeviceMTL::FlushEncoders()
 		}];
 	}
 	[m_current_render_cmdbuf commit];
+	m_previous_cmdbufs[m_command_buffer_index] = std::move(m_current_render_cmdbuf);
 	m_current_render_cmdbuf = nil;
+	m_command_buffer_index++;
+	if (m_command_buffer_index >= MAX_IN_FLIGHT)
+		m_command_buffer_index = 0;
 	m_current_draw++;
 	if (spin_cycles)
 	{

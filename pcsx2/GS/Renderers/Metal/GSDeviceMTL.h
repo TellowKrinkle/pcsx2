@@ -137,6 +137,7 @@ class GSTextureMTL;
 class GSDeviceMTL final : public GSDevice
 {
 public:
+	static constexpr u8 MAX_IN_FLIGHT = 3;
 	using DepthStencilSelector = GSHWDrawConfig::DepthStencilSelector;
 	using SamplerSelector = GSHWDrawConfig::SamplerSelector;
 	enum class UsePresentDrawable : u8
@@ -229,6 +230,7 @@ public:
 	MRCOwned<id<CAMetalDrawable>> m_current_drawable;
 	MRCOwned<MTLRenderPassDescriptor*> m_pass_desc;
 	u32 m_capture_start_frame;
+	u8 m_command_buffer_index = 0;
 	UsePresentDrawable m_use_present_drawable;
 	bool m_gpu_timing_enabled = false;
 	double m_accumulated_gpu_time = 0;
@@ -292,6 +294,7 @@ public:
 	BufferPair m_vertex_upload_buf;
 
 	// MARK: Ephemeral resources
+	MRCOwned<id<MTLCommandBuffer>> m_previous_cmdbufs[MAX_IN_FLIGHT];
 	MRCOwned<id<MTLCommandBuffer>> m_current_render_cmdbuf;
 	struct MainRenderEncoder
 	{
