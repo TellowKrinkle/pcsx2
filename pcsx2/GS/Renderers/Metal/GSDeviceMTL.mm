@@ -119,6 +119,7 @@ GSDeviceMTL::Map GSDeviceMTL::Allocate(UploadBuffer& buffer, size_t amt)
 		pxAssertRel(buffer.mtlbuffer, "Failed to allocate MTLBuffer (out of memory?)");
 		buffer.buffer = [buffer.mtlbuffer contents];
 		buffer.usage.Reset(newsize);
+		[buffer.mtlbuffer setLabel:@"TextureUpload"];
 	}
 
 	size_t pos = buffer.usage.Allocate(m_current_draw, amt);
@@ -160,11 +161,17 @@ GSDeviceMTL::Map GSDeviceMTL::Allocate(BufferPair& buffer, size_t amt)
 		pxAssertRel(buffer.cpubuffer, "Failed to allocate MTLBuffer (out of memory?)");
 		buffer.buffer = [buffer.cpubuffer contents];
 		buffer.usage.Reset(newsize);
-		if (!m_dev.features.unified_memory)
+		if (m_dev.features.unified_memory)
+		{
+			[buffer.cpubuffer setLabel:@"Main"];
+		}
+		else
 		{
 			options = MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked;
 			buffer.gpubuffer = MRCTransfer([m_dev.dev newBufferWithLength:newsize options:options]);
 			pxAssertRel(buffer.gpubuffer, "Failed to allocate MTLBuffer (out of memory?)");
+			[buffer.cpubuffer setLabel:@"MainUpload"];
+			[buffer.gpubuffer setLabel:@"Main"];
 		}
 	}
 
