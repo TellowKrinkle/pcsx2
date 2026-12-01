@@ -1,0 +1,68 @@
+name: Test Emulator
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        required: true
+        type: string
+      os:
+        required: false
+        type: string
+        default: ubuntu-22.04
+
+jobs:
+  test:
+    name: Test
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Checkout Tests
+        uses: actions/checkout@v7
+        with:
+          repository: PCSX2/pcsx2-test-suite
+          path: test-suite
+
+      - name: Install Packages
+        run: sudo apt-get -y install libopengl0 libegl1
+
+      - name: Fetch PCSX2
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ inputs.artifact }}
+          path: dl
+
+      - name: Fetch BIOS
+        run: curl "${{ secrets.PS2_BIOS }}" -o bios.bin 2>/dev/null
+
+      - name: Extract PCSX2
+        run: |
+          chmod +x dl/*.AppImage
+          dl/*.AppImage --appimage-extract
+
+      - name: Test Recompiler
+        run: |
+          git -C test-suite fetch origin "$(cat .github/workflows/scripts/autotests/recompiler.sha)"
+          git -C test-suite worktree add ../out-rec "$(cat .github/workflows/scripts/autotests/recompiler.sha)"
+          rm -r out-rec/*/
+          CONFIG="$PWD/run-rec" BIOS="$PWD/bios.bin" PCSX2="xvfb-run $PWD/squashfs-root/usr/bin/pcsx2-qt" CLEANUP="xvfb-run true" MODE=recompiler \
+          .github/workflows/scripts/autotests/run.sh "$PWD/test-suite" "$PWD/out-rec"
+
+      - name: Check Recompiler Results
+        run: git -C out-rec diff --exit-code
+
+      - name: Test Interpreter
+        run: |
+          git -C test-suite checkout "$(cat .github/workflows/scripts/autotests/tests.sha)"
+          git -C test-suite fetch origin "$(cat .github/workflows/scripts/autotests/interpreter.sha)"
+          git -C test-suite worktree add ../out-int "$(cat .github/workflows/scripts/autotests/interpreter.sha)"
+          rm -r out-int/*/
+          CONFIG="$PWD/run-int" BIOS="$PWD/bios.bin" PCSX2="xvfb-run $PWD/squashfs-root/usr/bin/pcsx2-qt" CLEANUP="xvfb-run true" MODE=interpreter \
+          .github/workflows/scripts/autotests/run.sh "$PWD/test-suite" "$PWD/out-int"
+
+      - name: Check Interpreter Results
+        run: git -C out-int diff --exit-code

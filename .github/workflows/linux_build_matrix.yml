@@ -43,3 +43,11 @@ jobs:
       cmakeflags: ""
       publish: false
     secrets: inherit
+  autotests:
+    needs: build_linux_debug
+    name: "Run Tests"
+    if: needs.build_linux_debug.outputs.test-artifact != ''
+    uses: ./.github/workflows/pcsx2_autotests.yml
+    with:
+      artifact: ${{ needs.build_linux_debug.outputs.test-artifact }}
+    secrets: inherit
