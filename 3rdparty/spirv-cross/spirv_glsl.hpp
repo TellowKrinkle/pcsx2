@@ -266,7 +266,7 @@ public:
 	// require_extension("GL_KHR_my_extension");
 	void require_extension(const std::string &ext);
 
-	// Returns the list of required extensions. After compilation this will contains any other 
+	// Returns the list of required extensions. After compilation this will contains any other
 	// extensions that the compiler used automatically, in addition to the user specified ones.
 	const SmallVector<std::string> &get_required_extensions() const;
 
@@ -460,13 +460,13 @@ protected:
 	                                  SmallVector<uint32_t> &inherited_expressions);
 	virtual void emit_subgroup_op(const Instruction &i);
 	virtual std::string type_to_glsl(const SPIRType &type, uint32_t id = 0);
+	virtual std::string type_to_packed_glsl(const SPIRType &type, uint32_t id = 0);
 	virtual std::string builtin_to_glsl(BuiltIn builtin, StorageClass storage);
 	virtual void emit_struct_member(const SPIRType &type, uint32_t member_type_id, uint32_t index,
 	                                const std::string &qualifier = "", uint32_t base_offset = 0);
 	virtual std::string image_type_glsl(const SPIRType &type, uint32_t id = 0, bool member = false);
-	std::string constant_expression(const SPIRConstant &c,
-	                                bool inside_block_like_struct_scope = false,
-	                                bool inside_struct_scope = false);
+	virtual std::string constant_expression(const SPIRConstant &c, bool inside_block_like_struct_scope = false,
+	                                        bool inside_struct_scope = false);
 	virtual std::string constant_op_expression(const SPIRConstantOp &cop);
 	virtual std::string constant_expression_vector(const SPIRConstant &c, uint32_t vector);
 	virtual void emit_fixup();
@@ -648,6 +648,7 @@ protected:
 		const char *nonuniform_qualifier = "nonuniformEXT";
 		const char *boolean_mix_function = "mix";
 		const char *printf_function = "debugPrintfEXT";
+		const char *cooperative_matrix_element_access = "";
 		std::string constant_null_initializer = "";
 		SPIRType::BaseType boolean_in_struct_remapped_type = SPIRType::Boolean;
 		bool swizzle_is_function = false;
@@ -796,6 +797,9 @@ protected:
 
 	StorageClass get_expression_effective_storage_class(uint32_t ptr);
 	virtual bool access_chain_needs_stage_io_builtin_translation(uint32_t base);
+	// Backends that declare an arrayed builtin input block (gl_in[]) as one flat array per builtin
+	// return that array's name here, so gl_in[i].gl_Position becomes <name>[i]. Empty = keep the block.
+	virtual std::string flattened_arrayed_builtin_name(uint32_t base, BuiltIn builtin);
 
 	virtual bool check_physical_type_cast(std::string &expr, const SPIRType *type, uint32_t physical_type);
 	virtual bool prepare_access_chain_for_scalar_access(std::string &expr, const SPIRType &type,
@@ -837,8 +841,15 @@ protected:
 			const GlslConstantNameMapping *mapping_start, const GlslConstantNameMapping *mapping_end,
 			bool register_expression_read = true);
 	std::string to_expression(uint32_t id, bool register_expression_read = true);
-	std::string to_composite_constructor_expression(const SPIRType &parent_type, uint32_t id, bool block_like_type);
-	std::string to_rerolled_array_expression(const SPIRType &parent_type, const std::string &expr, const SPIRType &type);
+
+	std::string to_composite_constructor_expression(const SPIRType &parent_type, uint32_t id,
+	                                                bool block_like_type, bool force_outer_initializer_scope);
+
+	std::string to_rerolled_array_expression(const SPIRType &parent_type, const std::string &expr, const SPIRType &type,
+	                                         bool is_packed, bool force_outer_initializer_scope);
+
+	void reroll_composite_insert_extract(std::string &expr, const SPIRType &expression_type,
+		const SPIRType &return_type, const SPIRType &composite_type, const uint32_t *chain, uint32_t count);
 	std::string to_enclosed_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_unpacked_expression(uint32_t id, bool register_expression_read = true);
 	std::string to_unpacked_row_major_matrix_expression(uint32_t id);
@@ -869,7 +880,7 @@ protected:
 	virtual std::string layout_for_member(const SPIRType &type, uint32_t index);
 	virtual std::string to_interpolation_qualifiers(const Bitset &flags);
 	std::string layout_for_variable(const SPIRVariable &variable);
-	std::string to_combined_image_sampler(VariableID image_id, VariableID samp_id);
+	std::string to_combined_image_sampler(VariableID image_id, VariableID samp_id, VariableID &combined_id);
 	virtual bool skip_argument(uint32_t id) const;
 	virtual bool emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rhs_id,
 	                             StorageClass lhs_storage, StorageClass rhs_storage);
@@ -959,6 +970,18 @@ protected:
 	{
 		return (options.es && options.version < 300) || (!options.es && options.version < 130);
 	}
+
+	inline bool is_mesh_model(ExecutionModel model) const
+	{
+		return model == ExecutionModelMeshEXT || model == ExecutionModelMeshNV;
+	}
+
+	inline bool is_task_model(ExecutionModel model) const
+	{
+		return model == ExecutionModelTaskEXT || model == ExecutionModelTaskNV;
+	}
+
+	bool is_mesh_nv() const;
 
 	inline bool is_legacy_es() const
 	{
@@ -1055,7 +1078,8 @@ protected:
 	void emit_while_loop_initializers(const SPIRBlock &block);
 	std::string undef_loop_variable_initializer_suffix(const SPIRVariable &var);
 	bool for_loop_initializers_are_same_type(const SPIRBlock &block);
-	bool optimize_read_modify_write(const SPIRType &type, const std::string &lhs, const std::string &rhs);
+	bool optimize_read_modify_write(const SPIRType &type, const std::string &lhs, const std::string &rhs,
+	                                 uint32_t lhs_id = 0);
 	void fixup_image_load_store_access();
 
 	bool type_is_empty(const SPIRType &type);
@@ -1130,6 +1154,8 @@ protected:
 	SmallVector<DescriptorHeapMapping> descriptor_heap_mappings;
 	bool is_descriptor_non_uniform(uint32_t id) const;
 	std::string to_descriptor_heap_layout(const SPIRType &type, StorageClass storage = StorageClassUniformConstant) const;
+
+	std::string construct_function_attributes(const SPIRFunction &func, bool is_entry_point);
 
 private:
 	void init();

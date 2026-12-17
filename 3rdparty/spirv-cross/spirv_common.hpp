@@ -378,6 +378,7 @@ enum Types
 	TypeUndef,
 	TypeString,
 	TypeDebugLocalVariable,
+	TypeConstantData,
 	TypeCount
 };
 
@@ -876,7 +877,8 @@ struct SPIRBlock : IVariant
 		Kill, // Discard
 		IgnoreIntersection, // Ray Tracing
 		TerminateRay, // Ray Tracing
-		EmitMeshTasks // Mesh shaders
+		EmitMeshTasks, // Mesh shaders
+		ShaderAbort
 	};
 
 	enum Merge
@@ -944,6 +946,12 @@ struct SPIRBlock : IVariant
 		ID groups[3];
 		ID payload;
 	} mesh = {};
+
+	struct
+	{
+		TypeID physical_type;
+		ID payload;
+	} shader_abort = {};
 
 	SmallVector<Instruction> ops;
 
@@ -1016,8 +1024,9 @@ struct SPIRFunction : IVariant
 		type = TypeFunction
 	};
 
-	SPIRFunction(TypeID return_type_, TypeID function_type_)
+	SPIRFunction(TypeID return_type_, uint32_t function_control_, TypeID function_type_)
 	    : return_type(return_type_)
+		, function_control(function_control_)
 	    , function_type(function_type_)
 	{
 	}
@@ -1052,10 +1061,10 @@ struct SPIRFunction : IVariant
 		VariableID sampler_id;
 		bool global_image;
 		bool global_sampler;
-		bool depth;
 	};
 
 	TypeID return_type;
+	uint32_t function_control;
 	TypeID function_type;
 	SmallVector<Parameter> arguments;
 
@@ -1224,6 +1233,23 @@ struct SPIRVariable : IVariant
 	SPIRV_CROSS_DECLARE_CLONE(SPIRVariable)
 };
 
+struct SPIRConstantData : IVariant
+{
+	enum
+	{
+		type = TypeConstantData
+	};
+
+	SPIRConstantData(TypeID type_id_, const uint32_t *words_, uint32_t word_count, bool specialization_)
+		: type_id(type_id_), words(words_, words_ + word_count), specialization(specialization_) {}
+
+	TypeID type_id;
+	SmallVector<uint32_t> words;
+	bool specialization;
+
+	SPIRV_CROSS_DECLARE_CLONE(SPIRConstantData)
+};
+
 struct SPIRConstant : IVariant
 {
 	enum
@@ -1331,7 +1357,7 @@ struct SPIRConstant : IVariant
 		else
 		{
 			// Reuse the FP16 to FP32 code. Cute bit-hackery.
-			return f16_to_f32((int16_t(int8_t(v)) << 7) & (0xffff ^ 0x4000)) * 256.0f;
+			return f16_to_f32((uint16_t(int8_t(v)) << 7) & (0xffff ^ 0x4000)) * 256.0f;
 		}
 	}
 
@@ -1527,6 +1553,12 @@ struct SPIRConstant : IVariant
 	    : constant_type(constant_type_)
 	    , specialization(specialized)
 	{
+		// A composite constant must have at least one constituent. With zero
+		// constituents vector_elements[0] is read from an uninitialized pointer,
+		// which is an out-of-bounds read on malformed input.
+		if (num_elements == 0)
+			SPIRV_CROSS_THROW("Composite constant must have at least one constituent.");
+
 		bool matrix = vector_elements[0]->m.c[0].vecsize > 1;
 
 		if (num_elements > 4)
@@ -2107,6 +2139,8 @@ static const uint32_t ResourceBindingPushConstantDescriptorSet = ~(0u);
 // Special constant used in a {MSL,HLSL}ResourceBinding binding
 // element to indicate the bindings for the push constants.
 static const uint32_t ResourceBindingPushConstantBinding = 0;
+
+std::string extract_string(const uint32_t *spirv, size_t size);
 } // namespace SPIRV_CROSS_NAMESPACE
 
 namespace std

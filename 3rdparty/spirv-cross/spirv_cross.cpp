@@ -201,7 +201,8 @@ bool Compiler::block_is_pure(const SPIRBlock &block)
 	if (block.terminator == SPIRBlock::Kill ||
 	    block.terminator == SPIRBlock::TerminateRay ||
 	    block.terminator == SPIRBlock::IgnoreIntersection ||
-	    block.terminator == SPIRBlock::EmitMeshTasks)
+	    block.terminator == SPIRBlock::EmitMeshTasks ||
+	    block.terminator == SPIRBlock::ShaderAbort)
 		return false;
 
 	for (auto &i : block.ops)
@@ -639,6 +640,9 @@ uint32_t Compiler::expression_type_id(uint32_t id) const
 	case TypeAccessChain:
 		return get<SPIRAccessChain>(id).basetype;
 
+	case TypeConstantData:
+		return get<SPIRConstantData>(id).type_id;
+
 	default:
 		SPIRV_CROSS_THROW("Cannot resolve expression type.");
 	}
@@ -819,6 +823,16 @@ bool Compiler::is_physical_pointer_to_buffer_block(const SPIRType &type) const
 bool Compiler::is_runtime_size_array(const SPIRType &type)
 {
 	return type.op == OpTypeRuntimeArray;
+}
+
+bool Compiler::is_struct_wrapped_opaque_descriptor_array(const SPIRType &type) const
+{
+	// Specific detection of glslang code patterns.
+	return type.basetype == SPIRType::Struct &&
+	       has_decoration(type.self, DecorationBlock) &&
+	       type.member_types.size() == 1 &&
+	       type_is_opaque_value(get<SPIRType>(type.member_types.front())) &&
+	       is_runtime_size_array(get<SPIRType>(type.member_types.front()));
 }
 
 ShaderResources Compiler::get_shader_resources() const
@@ -2044,7 +2058,7 @@ bool Compiler::traverse_all_reachable_opcodes(const SPIRFunction &func, OpcodeHa
 uint32_t Compiler::type_struct_member_offset(const SPIRType &type, uint32_t index) const
 {
 	auto *type_meta = ir.find_meta(type.self);
-	if (type_meta)
+	if (type_meta && index < type_meta->members.size())
 	{
 		// Decoration must be set in valid SPIR-V, otherwise throw.
 		auto &dec = type_meta->members[index];
@@ -2077,7 +2091,7 @@ uint32_t Compiler::type_struct_member_array_stride(const SPIRType &type, uint32_
 uint32_t Compiler::type_struct_member_matrix_stride(const SPIRType &type, uint32_t index) const
 {
 	auto *type_meta = ir.find_meta(type.self);
-	if (type_meta)
+	if (type_meta && index < type_meta->members.size())
 	{
 		// Decoration must be set in valid SPIR-V, otherwise throw.
 		// MatrixStride is part of OpMemberDecorate.
@@ -2923,7 +2937,7 @@ bool Compiler::CombinedImageSamplerHandler::end_function_scope(const uint32_t *a
 			if (s)
 				sampler_id = s->self;
 
-			register_combined_image_sampler(caller, 0, image_id, sampler_id, param.depth);
+			register_combined_image_sampler(caller, 0, image_id, sampler_id);
 		}
 	}
 
@@ -2932,14 +2946,13 @@ bool Compiler::CombinedImageSamplerHandler::end_function_scope(const uint32_t *a
 
 void Compiler::CombinedImageSamplerHandler::register_combined_image_sampler(SPIRFunction &caller,
                                                                             VariableID combined_module_id,
-                                                                            VariableID image_id, VariableID sampler_id,
-                                                                            bool depth)
+                                                                            VariableID image_id, VariableID sampler_id)
 {
 	// We now have a texture ID and a sampler ID which will either be found as a global
 	// or a parameter in our own function. If both are global, they will not need a parameter,
 	// otherwise, add it to our list.
 	SPIRFunction::CombinedImageSamplerParameter param = {
-		0u, image_id, sampler_id, true, true, depth,
+		0u, image_id, sampler_id, true, true,
 	};
 
 	auto texture_itr = find_if(begin(caller.arguments), end(caller.arguments),
@@ -2983,7 +2996,6 @@ void Compiler::CombinedImageSamplerHandler::register_combined_image_sampler(SPIR
 		type.basetype = SPIRType::SampledImage;
 		type.pointer = false;
 		type.storage = StorageClassGeneric;
-		type.image.depth = depth;
 
 		ptr_type = type;
 		ptr_type.pointer = true;
@@ -3210,8 +3222,7 @@ bool Compiler::CombinedImageSamplerHandler::handle(Op opcode, const uint32_t *ar
 
 			uint32_t combined_id = args[1];
 
-			auto &combined_type = compiler.get<SPIRType>(args[0]);
-			register_combined_image_sampler(callee, combined_id, image_id, sampler_id, combined_type.image.depth);
+			register_combined_image_sampler(callee, combined_id, image_id, sampler_id);
 		}
 	}
 
@@ -4808,11 +4819,16 @@ void Compiler::analyze_image_and_sampler_usage()
 			comparison_ids.insert(combined.combined_id);
 }
 
-bool Compiler::CombinedImageSamplerDrefHandler::handle(Op opcode, const uint32_t *args, uint32_t)
+bool Compiler::CombinedImageSamplerDrefHandler::handle(Op opcode, const uint32_t *args, uint32_t length)
 {
 	// Mark all sampled images which are used with Dref.
 	switch (opcode)
 	{
+	case OpCopyObject:
+		if (length >= 3)
+			copy_sources[args[1]] = args[2];
+		return true;
+
 	case OpImageSampleDrefExplicitLod:
 	case OpImageSampleDrefImplicitLod:
 	case OpImageSampleProjDrefExplicitLod:
@@ -4823,8 +4839,19 @@ bool Compiler::CombinedImageSamplerDrefHandler::handle(Op opcode, const uint32_t
 	case OpImageSparseSampleDrefExplicitLod:
 	case OpImageDrefGather:
 	case OpImageSparseDrefGather:
-		dref_combined_samplers.insert(args[2]);
+	{
+		// Also mark the sampled image a copy was made from, so the comparison state reaches the OpSampledImage.
+		uint32_t id = args[2];
+		for (;;)
+		{
+			dref_combined_samplers.insert(id);
+			auto itr = copy_sources.find(id);
+			if (itr == copy_sources.end())
+				break;
+			id = itr->second;
+		}
 		return true;
+	}
 
 	default:
 		break;
@@ -5011,6 +5038,16 @@ bool Compiler::CombinedImageSamplerUsageHandler::handle(Op opcode, const uint32_
 		// If we load a SampledImage and it will be used with Dref, propagate the state up.
 		if (dref_combined_samplers.count(args[1]) != 0)
 			add_hierarchy_to_comparison_ids(args[1]);
+		break;
+	}
+
+	case OpCopyObject:
+	{
+		if (length < 3)
+			return false;
+
+		// A copy of a comparison image or sampler must be a comparison one as well.
+		add_dependency(args[1], args[2]);
 		break;
 	}
 
@@ -5264,11 +5301,10 @@ bool Compiler::is_desktop_only_format(ImageFormat format)
 	return false;
 }
 
-// An image is determined to be a depth image if it is marked as a depth image and is not also
-// explicitly marked with a color format, or if there are any sample/gather compare operations on it.
-bool Compiler::is_depth_image(const SPIRType &type, uint32_t id) const
+// While OpTypeImage has a depth field, it's effectively ignored in Vulkan.
+bool Compiler::is_depth_image(uint32_t id) const
 {
-	return (type.image.depth && type.image.format == ImageFormatUnknown) || comparison_ids.count(id);
+	return comparison_ids.count(id);
 }
 
 bool Compiler::type_is_opaque_value(const SPIRType &type) const
@@ -5510,7 +5546,7 @@ void Compiler::analyze_descriptor_heap_types()
 				if (ptr_type.basetype == SPIRType::Struct)
 				{
 					DescriptorHeapMeta meta = {};
-					meta.type = ptr_type.self;
+					meta.data_type = ptr_type.self;
 					meta.hlsl_style_stride = hlsl_style_stride_access_chains.count(args[2]);
 					meta.buffer_pointer_id = args[1];
 					meta.storage = ptr_type.storage;
@@ -5531,6 +5567,25 @@ void Compiler::analyze_descriptor_heap_types()
 			{
 				auto &data_type = compiler.get<SPIRType>(args[2]);
 
+				// Newer glslang can emit uniformconstant descriptors as:
+				// struct { non{readable,writable} T descriptors[]; }, as a way to add NonWritable / NonReadable.
+				// Detect this as a special case. We cannot deal with arbitrary complication in HLLs.
+				bool is_struct_wrapped_runtime_array = compiler.is_struct_wrapped_opaque_descriptor_array(data_type);
+
+				TypeID descriptor_array_type_id = args[2];
+				if (is_struct_wrapped_runtime_array)
+				{
+					descriptor_array_type_id = data_type.member_types.front();
+					if (!compiler.has_member_decoration(data_type.self, 0, DecorationOffset) &&
+					    compiler.get_member_decoration(data_type.self, 0, DecorationOffset) != 0)
+					{
+						ID offset_id = compiler.get_member_decoration(data_type.self, 0, DecorationOffsetIdEXT);
+						auto *c = compiler.maybe_get <SPIRConstant>(offset_id);
+						if (!c || c->specialization || c->scalar() != 0)
+							SPIRV_CROSS_THROW("Offset for resource heap must be constant 0.");
+					}
+				}
+
 				if (compiler.is_pointer(data_type))
 					SPIRV_CROSS_THROW("pointer type not allowed.");
 
@@ -5539,11 +5594,11 @@ void Compiler::analyze_descriptor_heap_types()
 				// Need to validate the array stride and types. HLLs are not flexible enough to support the full flexibility of SPIR-V.
 				if (BuiltIn(compiler.get_decoration(args[3], DecorationBuiltIn)) == BuiltInResourceHeapEXT)
 				{
-					if (!compiler.is_runtime_size_array(data_type))
+					if (!is_struct_wrapped_runtime_array && !is_runtime_size_array(data_type))
 						SPIRV_CROSS_THROW("Descriptor heap must be accessed as a runtime array.");
 
 					// The only meaningful use of this is ArrayStride equal to sizeof(type) right now.
-					uint32_t array_stride_id = compiler.get_decoration(args[2], DecorationArrayStrideIdEXT);
+					uint32_t array_stride_id = compiler.get_decoration(descriptor_array_type_id, DecorationArrayStrideIdEXT);
 					if (!array_stride_id)
 						SPIRV_CROSS_THROW("Expected ArrayStrideIdEXT to be set for resource heap.");
 
@@ -5574,19 +5629,20 @@ void Compiler::analyze_descriptor_heap_types()
 					if (c && !c->size_of_type)
 						SPIRV_CROSS_THROW("Resource heap array stride must be ConstantSizeOfEXT for high level languages.");
 
-					auto &element_type = compiler.get<SPIRType>(data_type.parent_type);
+					auto &descriptor_array_type = compiler.get<SPIRType>(descriptor_array_type_id);
+					auto &element_type = compiler.get<SPIRType>(descriptor_array_type.parent_type);
 
 					if (element_type.basetype == SPIRType::DescriptorHeapBuffer)
 					{
 						if (c && compiler.get<SPIRType>(c->size_of_type).basetype != SPIRType::DescriptorHeapBuffer)
 							SPIRV_CROSS_THROW("Buffer descriptors in heap must be ConstantSizeOfEXT(OpTypeBufferEXT) for GLSL.");
 					}
-					else if (data_type.basetype == SPIRType::Image)
+					else if (element_type.basetype == SPIRType::Image)
 					{
 						if (c && compiler.get<SPIRType>(c->size_of_type).basetype != SPIRType::Image)
 							SPIRV_CROSS_THROW("Image descriptors in heap must be ConstantSizeOfEXT(OpTypeImage) for GLSL.");
 					}
-					else if (data_type.basetype == SPIRType::AccelerationStructure)
+					else if (element_type.basetype == SPIRType::AccelerationStructure)
 					{
 						if (c && compiler.get<SPIRType>(c->size_of_type).basetype != SPIRType::AccelerationStructure)
 							SPIRV_CROSS_THROW("RTAS descriptors in heap must be ConstantSizeOfEXT(OpTypeAccelerationStructure) for GLSL.");
@@ -5594,11 +5650,11 @@ void Compiler::analyze_descriptor_heap_types()
 				}
 				else if (BuiltIn(compiler.get_decoration(args[3], DecorationBuiltIn)) == BuiltInSamplerHeapEXT)
 				{
-					if (!compiler.is_runtime_size_array(data_type))
+					if (!is_struct_wrapped_runtime_array && !is_runtime_size_array(data_type))
 						SPIRV_CROSS_THROW("Descriptor heap must be accessed as a runtime array.");
 
 					// The only meaningful use of this is ArrayStride equal to sizeof(sampler) right now.
-					uint32_t array_stride_id = compiler.get_decoration(args[2], DecorationArrayStrideIdEXT);
+					uint32_t array_stride_id = compiler.get_decoration(descriptor_array_type_id, DecorationArrayStrideIdEXT);
 					if (!array_stride_id)
 						SPIRV_CROSS_THROW("Expected ArrayStrideIdEXT to be set for sampler heap.");
 
@@ -5611,23 +5667,38 @@ void Compiler::analyze_descriptor_heap_types()
 				if (hlsl_style_stride)
 					hlsl_style_stride_access_chains.insert(args[1]);
 
-				if (data_type.basetype == SPIRType::SampledImage)
+				auto *element_type = &compiler.get<SPIRType>(descriptor_array_type_id);
+				while (compiler.is_array(*element_type))
+					element_type = &compiler.get<SPIRType>(element_type->parent_type);
+
+				if (element_type->basetype == SPIRType::SampledImage)
 				{
 					SPIRV_CROSS_THROW("Attempting to access heap as combined sampler image. This does not make sense.");
 				}
-				else if (data_type.basetype == SPIRType::Image ||
-				         data_type.basetype == SPIRType::AccelerationStructure ||
-				         data_type.basetype == SPIRType::Sampler)
+				else if (element_type->basetype == SPIRType::Image ||
+				         element_type->basetype == SPIRType::AccelerationStructure ||
+				         element_type->basetype == SPIRType::Sampler)
 				{
 					DescriptorHeapMeta meta = {};
-					meta.type = data_type.self;
+					meta.data_type = element_type->self;
+					meta.name_type = data_type.self;
 					meta.hlsl_style_stride = hlsl_style_stride;
+
+					if (is_struct_wrapped_runtime_array)
+					{
+						meta.nonreadable = compiler.has_member_decoration(data_type.self, 0, DecorationNonReadable);
+						meta.nonwritable = compiler.has_member_decoration(data_type.self, 0, DecorationNonWritable);
+						meta.coherent = compiler.has_member_decoration(data_type.self, 0, DecorationCoherent);
+						meta.is_volatile = compiler.has_member_decoration(data_type.self, 0, DecorationVolatile);
+						meta.is_restrict = compiler.has_member_decoration(data_type.self, 0, DecorationRestrict);
+					}
+
 					add_unique_type(meta);
 				}
 				else if (buffer_pointers.count(args[3]) != 0)
 				{
-					if (!compiler.has_decoration(data_type.self, DecorationBlock) &&
-					    !compiler.has_decoration(data_type.self, DecorationBufferBlock))
+					if (!compiler.has_decoration(element_type->self, DecorationBlock) &&
+					    !compiler.has_decoration(element_type->self, DecorationBufferBlock))
 					{
 						SPIRV_CROSS_THROW("BufferPointerEXT must reference a block type.");
 					}
@@ -5638,7 +5709,7 @@ void Compiler::analyze_descriptor_heap_types()
 					{
 						// This is where the pointer becomes typed, so register it here.
 						DescriptorHeapMeta meta = {};
-						meta.type = data_type.self;
+						meta.data_type = data_type.self;
 						meta.hlsl_style_stride = pointer_meta.hlsl_style_stride;
 						meta.buffer_pointer_id = args[3];
 						meta.storage = buffer_type.storage;
@@ -5674,11 +5745,12 @@ void Compiler::analyze_descriptor_heap_types()
 
 		void add_unique_type(const DescriptorHeapMeta &meta)
 		{
-			assert(meta.type != 0);
+			assert(meta.data_type != 0);
 
 			for (auto &type : heap_types)
 			{
-				if (type.type == meta.type && type.storage == meta.storage &&
+				if (type.data_type == meta.data_type && type.name_type == meta.name_type &&
+				    type.storage == meta.storage &&
 				    type.buffer_pointer_id == meta.buffer_pointer_id &&
 				    type.nonreadable == meta.nonreadable &&
 				    type.nonwritable == meta.nonwritable &&
@@ -6012,6 +6084,25 @@ void Compiler::analyze_interlocked_resource_usage()
 		interlocked_is_complex =
 		    !handler.use_critical_section || handler.interlock_function_id != ir.default_entry_point;
 	}
+}
+
+void Compiler::analyze_shader_abort_usage()
+{
+	ir.for_each_typed_id<SPIRFunction>([&](uint32_t, const SPIRFunction &func)
+	{
+		for (auto &block_id : func.blocks)
+		{
+			auto &block = this->get<SPIRBlock>(block_id);
+			if (block.terminator == SPIRBlock::ShaderAbort)
+			{
+				// Don't declare this explicitly.
+				abort_block_types.insert(block.shader_abort.physical_type);
+				// Mark the composite as being consumed by abort.
+				// It should not be emitted as-is.
+				abort_payloads[block.shader_abort.payload] = {};
+			}
+		}
+	});
 }
 
 // Helper function

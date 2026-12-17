@@ -424,6 +424,14 @@ public:
 		// builtins are processed, but should result in more efficient usage of the GPU.
 		bool multi_patch_workgroup = false;
 
+		// Vulkan resets PrimitiveId to zero for each instance of a tessellated draw, but Metal's patch
+		// index counts across all instances. When enabled, a PrimitiveId read in a tessellation control
+		// shader (with multi_patch_workgroup) or a tessellation evaluation shader becomes
+		// (patch index % spvIndirectParams[2]), where spvIndirectParams[2] is the number of patches in
+		// one instance, supplied by the caller. Tessellation evaluation shaders then take
+		// spvIndirectParams as an extra buffer at indirect_params_buffer_index.
+		bool instance_relative_patch_id = false;
+
 		// Use storage buffers instead of vertex-style attributes for tessellation evaluation
 		// input. This may require conversion of inputs in the generated post-tessellation
 		// vertex shader, but allows the use of nested arrays.
@@ -819,10 +827,12 @@ protected:
 		SPVFuncImplFindSMsb,
 		SPVFuncImplFindUMsb,
 		SPVFuncImplSSign,
+		SPVFuncImplUnsafeArray, // Allow Metal to use the array<T> template to make arrays a value type
 		SPVFuncImplArrayCopy,
 		SPVFuncImplArrayCopyMultidim,
 		SPVFuncImplArrayCopyExtendedSrc,
 		SPVFuncImplArrayCopyExtendedDst,
+		SPVFuncImplArrayCopyPacked,
 		SPVFuncImplTexelBufferCoords,
 		SPVFuncImplImage2DAtomicCoords, // Emulate texture2D atomic operations
 		SPVFuncImplGradientCube,
@@ -831,7 +841,6 @@ protected:
 		SPVFuncImplFSub,
 		SPVFuncImplQuantizeToF16,
 		SPVFuncImplCubemapTo2DArrayFace,
-		SPVFuncImplUnsafeArray, // Allow Metal to use the array<T> template to make arrays a value type
 		SPVFuncImplStorageMatrix, // Allow threadgroup construction of matrices
 		SPVFuncImplInverse4x4,
 		SPVFuncImplInverse3x3,
@@ -848,6 +857,7 @@ protected:
 		SPVFuncImplSubgroupBroadcast,
 		SPVFuncImplSubgroupBroadcastFirst,
 		SPVFuncImplSubgroupBallot,
+		SPVFuncImplSubgroupInvocationIdFromBallot,
 		SPVFuncImplSubgroupBallotBitExtract,
 		SPVFuncImplSubgroupBallotFindLSB,
 		SPVFuncImplSubgroupBallotFindMSB,
@@ -927,6 +937,7 @@ protected:
 	void emit_binary_ptr_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1, const char *op);
 	std::string to_ptr_expression(uint32_t id, bool register_expression_read = true);
 	void emit_binary_unord_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1, const char *op);
+	void emit_binary_ord_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1, const char *op);
 	void emit_instruction(const Instruction &instr) override;
 	void emit_glsl_op(uint32_t result_type, uint32_t result_id, uint32_t op, const uint32_t *args,
 	                  uint32_t count) override;
@@ -950,6 +961,7 @@ protected:
 	                        const std::string &qualifier = "", uint32_t base_offset = 0) override;
 	std::string type_to_glsl(const SPIRType &type, uint32_t id, bool member);
 	std::string type_to_glsl(const SPIRType &type, uint32_t id = 0) override;
+	std::string type_to_packed_glsl(const SPIRType &type, uint32_t id = 0) override;
 	void emit_block_hints(const SPIRBlock &block) override;
 	void emit_mesh_entry_point();
 	void emit_mesh_outputs();
@@ -1007,6 +1019,9 @@ protected:
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
 	bool is_mesh_shader() const;
+	bool is_mesh_output_with_default(BuiltIn builtin, StorageClass storage) const;
+	bool is_64bit_integer_interface(const SPIRType &type) const;
+	std::string interface_word_swizzle(const SPIRType &type, uint32_t index);
 
 	void preprocess_op_codes();
 	void localize_global_variables();
@@ -1014,6 +1029,7 @@ protected:
 	void mark_packable_structs();
 	void mark_as_packable(SPIRType &type);
 	void mark_as_workgroup_struct(SPIRType &type);
+	void mark_workgroup_struct_vec3_packed(SPIRType &type);
 
 	std::unordered_map<uint32_t, std::set<uint32_t>> function_global_vars;
 	void extract_global_variables_from_function(uint32_t func_id, std::set<uint32_t> &added_arg_ids,
@@ -1079,6 +1095,7 @@ protected:
 
 	void emit_custom_templates();
 	void emit_custom_functions();
+	void emit_precise_helper_begin(const char *signature);
 	void emit_resources();
 	void emit_specialization_constants_and_structs();
 	void emit_interface_block(uint32_t ib_var_id);
@@ -1105,6 +1122,7 @@ protected:
 	bool is_sample_rate() const;
 	bool is_intersection_query() const;
 	bool is_direct_input_builtin(BuiltIn builtin);
+	bool subgroup_invocation_id_from_ballot() const;
 	std::string builtin_qualifier(BuiltIn builtin);
 	std::string builtin_type_decl(BuiltIn builtin, uint32_t id = 0);
 	std::string built_in_func_arg(BuiltIn builtin, bool prefix_comma);
@@ -1177,6 +1195,22 @@ protected:
 	bool emit_array_copy(const char *expr, uint32_t lhs_id, uint32_t rhs_id,
 	                     StorageClass lhs_storage, StorageClass rhs_storage) override;
 	void build_implicit_builtins();
+
+	// Emulates element-wise operations on simdgroup matrices, which Metal does not support natively.
+	std::string to_cooperative_matrix_component(uint32_t id, const std::string &index);
+	void emit_cooperative_matrix_unary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op);
+	void emit_cooperative_matrix_binary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1,
+	                                       const char *op);
+	void emit_cooperative_matrix_unary_func_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op);
+	void emit_cooperative_matrix_select_op(uint32_t result_type, uint32_t result_id, uint32_t cond, uint32_t op0,
+	                                       uint32_t op1);
+	std::string to_cooperative_matrix_transpose(uint32_t layout);
+	std::string constant_expression(const SPIRConstant &c, bool inside_block_like_struct_scope = false,
+	                                bool inside_struct_scope = false) override;
+	bool maybe_emit_cooperative_matrix_op(const Instruction &instruction);
+	void validate_cooperative_matrix_type(const SPIRType &type);
+	void validate_cooperative_matrix_types();
+	bool emit_cooperative_matrix_static_asserts(const SPIRType &type, std::unordered_set<uint64_t> &asserted_operands);
 	uint32_t build_constant_uint_array_pointer();
 	void emit_entry_point_declarations() override;
 	bool uses_explicit_early_fragment_test();
@@ -1248,6 +1282,7 @@ protected:
 	std::unordered_map<uint32_t, MSLShaderInterfaceVariable> inputs_by_builtin;
 	std::map<LocationComponentPair, MSLShaderInterfaceVariable> outputs_by_location;
 	std::unordered_map<uint32_t, MSLShaderInterfaceVariable> outputs_by_builtin;
+	std::unordered_set<uint32_t> workgroup_vec3_packed_structs;
 	std::unordered_set<uint32_t> location_inputs_in_use;
 	std::unordered_set<uint32_t> location_inputs_in_use_fallback;
 	std::unordered_set<uint32_t> location_outputs_in_use;
@@ -1293,6 +1328,8 @@ protected:
 
 	bool has_sampled_images = false;
 	bool builtin_declaration = false; // Handle HLSL-style 0-based vertex/instance index.
+	std::string to_raw_primitive_id_expression();
+	bool is_instance_relative_primitive_id() const;
 
 	bool is_using_builtin_array = false; // Force the use of C style array declaration.
 	bool using_builtin_array() const;
@@ -1365,6 +1402,7 @@ protected:
 
 	void emit_argument_buffer_aliased_descriptor(const SPIRVariable &aliased_var,
 	                                             const SPIRVariable &base_var);
+	void emit_argument_buffer_aliased_sampler(const SPIRVariable &aliased_var, const SPIRVariable &base_var);
 
 	void analyze_argument_buffers();
 	bool descriptor_set_is_argument_buffer(uint32_t desc_set) const;
@@ -1380,6 +1418,7 @@ protected:
 	uint32_t build_msl_interpolant_type(uint32_t type_id, bool is_noperspective);
 
 	bool suppress_missing_prototypes = false;
+	bool uses_cooperative_matrix = false;
 	bool suppress_incompatible_pointer_types_discard_qualifiers = false;
 	bool suppress_sometimes_unitialized = false;
 

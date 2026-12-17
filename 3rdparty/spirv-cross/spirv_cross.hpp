@@ -723,6 +723,7 @@ protected:
 	bool is_physical_or_buffer_pointer(const SPIRType &type) const;
 	bool is_physical_pointer_to_buffer_block(const SPIRType &type) const;
 	static bool is_runtime_size_array(const SPIRType &type);
+	bool is_struct_wrapped_opaque_descriptor_array(const SPIRType &type) const;
 	uint32_t expression_type_id(uint32_t id) const;
 	const SPIRType &expression_type(uint32_t id) const;
 	bool expression_is_lvalue(uint32_t id) const;
@@ -932,7 +933,7 @@ protected:
 		void push_remap_parameters(const SPIRFunction &func, const uint32_t *args, uint32_t length);
 		void pop_remap_parameters();
 		void register_combined_image_sampler(SPIRFunction &caller, VariableID combined_id, VariableID texture_id,
-		                                     VariableID sampler_id, bool depth);
+		                                     VariableID sampler_id);
 	};
 
 	struct DummySamplerForCombinedImageHandler : OpcodeHandler
@@ -1013,6 +1014,8 @@ protected:
 		bool handle(Op opcode, const uint32_t *args, uint32_t length) override;
 
 		std::unordered_set<uint32_t> dref_combined_samplers;
+		// OpCopyObject result -> source, e.g. for nonuniformEXT(sampler2DShadow(...)) in GLSL.
+		std::unordered_map<uint32_t, uint32_t> copy_sources;
 	};
 
 	struct CombinedImageSamplerUsageHandler : OpcodeHandler
@@ -1117,12 +1120,15 @@ protected:
 
 	struct DescriptorHeapMeta
 	{
-		TypeID type;
+		TypeID data_type;
+		TypeID name_type; // This can be non-zero, as a way to disambiguate.
 		bool hlsl_style_stride;
 
 		// For buffers
 		ID buffer_pointer_id;
 		StorageClass storage;
+
+		// For buffers and storage images if using newer glslang.
 		bool nonwritable;
 		bool nonreadable;
 		bool coherent;
@@ -1207,6 +1213,10 @@ protected:
 
 	void make_constant_null(uint32_t id, uint32_t type);
 
+	void analyze_shader_abort_usage();
+	std::unordered_set<uint32_t> abort_block_types;
+	std::unordered_map<uint32_t, SmallVector<uint32_t>> abort_payloads;
+
 	std::unordered_map<uint32_t, std::string> declared_block_names;
 
 	static bool instruction_to_result_type(
@@ -1215,7 +1225,7 @@ protected:
 	Bitset combined_decoration_for_member(const SPIRType &type, uint32_t index) const;
 	static bool is_desktop_only_format(ImageFormat format);
 
-	bool is_depth_image(const SPIRType &type, uint32_t id) const;
+	bool is_depth_image(uint32_t id) const;
 
 	void set_extended_decoration(uint32_t id, ExtendedDecorations decoration, uint32_t value = 0);
 	uint32_t get_extended_decoration(uint32_t id, ExtendedDecorations decoration) const;
