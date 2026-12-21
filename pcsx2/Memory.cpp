@@ -452,7 +452,7 @@ void memMapPhy()
 //Why is this required ?
 void memMapKernelMem()
 {
-	//lower 512 mb: direct map
+	//lower 512 mb will be mapped by the BIOS
 	//vtlb_VMap(0x00000000,0x00000000,0x20000000);
 	//0x8* mirror
 	vtlb_VMap(0x80000000, 0x00000000, _1mb*512);
@@ -1130,8 +1130,6 @@ void memReset()
 	//vtlb_Reset();
 
 	// reset memLUT (?)
-	//vtlb_VMap(0x00000000,0x00000000,0x20000000);
-	//vtlb_VMapUnmap(0x20000000,0x60000000);
 
 	memMapPhy();
 	memMapVUmicro();
@@ -1139,9 +1137,6 @@ void memReset()
 	memMapSupervisorMem();
 	memMapUserMem();
 	memSetKernelMode();
-
-	vtlb_VMap(0x00000000,0x00000000,0x20000000);
-	vtlb_VMapUnmap(0x20000000,0x60000000);
 
 	std::memset(s_ba, 0, sizeof(s_ba));
 
